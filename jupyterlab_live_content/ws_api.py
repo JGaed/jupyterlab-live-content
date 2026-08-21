@@ -3,11 +3,12 @@
 """WebSocket API for ``jupyterlab-live-content``.
 
 ``LiveContentManager`` owns the shared server-side state: connected clients, the
-``path -> {clients}`` routing table, a single :func:`watchfiles.awatch` task, and
-the last-computed per-notebook manifest. When a watched file that some client has
-open changes on disk, the manager either broadcasts an incremental ``nb_update``
-(for notebooks, describing exactly which cells changed) or a coarse
-``server_update`` (for other documents).
+``path -> {clients}`` routing table, subscription-scoped
+:func:`watchfiles.awatch` tasks, and the last-computed per-notebook manifest.
+Only immediate directories containing open documents are watched, without
+recursion. When an open file changes on disk, the manager either broadcasts an
+incremental ``nb_update`` (for notebooks, describing exactly which cells changed)
+or a coarse ``server_update`` (for other documents).
 
 ``LiveContentWebSocketHandler`` is a thin authenticated tornado WebSocket handler
 that forwards parsed client messages to the manager.
@@ -58,8 +59,10 @@ class LiveContentManager:
         # Last-computed manifest per notebook path, for cheap change detection.
         self._manifests: Dict[str, nb_hash.NbManifest] = {}
 
-        self._watch_task: Optional["asyncio.Task"] = None
-        self._stop_event: Optional[asyncio.Event] = None
+        # One non-recursive watcher per directory containing subscribed files.
+        # Paths are API paths; directory keys are canonical filesystem paths.
+        self._watched_paths: Dict[str, Set[str]] = {}
+        self._watch_tasks: Dict[str, "asyncio.Task"] = {}
 
     # -- client lifecycle ---------------------------------------------------
 
@@ -76,11 +79,15 @@ class LiveContentManager:
             if not subs:
                 del self._subscriptions[path]
                 self._manifests.pop(path, None)
+                self._unwatch_path(path)
 
     # -- subscription routing ----------------------------------------------
 
     def subscribe(self, client: "LiveContentWebSocketHandler", path: str) -> None:
+        is_new_path = path not in self._subscriptions
         self._subscriptions.setdefault(path, set()).add(client)
+        if is_new_path:
+            self._watch_path(path)
         if nb_service.is_notebook_path(path):
             asyncio.ensure_future(self._send_manifest(client, path))
 
@@ -92,6 +99,7 @@ class LiveContentManager:
         if not subs:
             del self._subscriptions[path]
             self._manifests.pop(path, None)
+            self._unwatch_path(path)
 
     # -- client requests ----------------------------------------------------
 
@@ -178,20 +186,45 @@ class LiveContentManager:
 
     # -- filesystem watching ------------------------------------------------
 
-    def ensure_watching(self) -> None:
-        if self._watch_task is not None and not self._watch_task.done():
+    def _watch_path(self, path: str) -> None:
+        target = self._to_os_path(path)
+        if target is None:
+            self.log.warning("live-content: refusing to watch invalid path %r", path)
             return
-        self._stop_event = asyncio.Event()
-        self._watch_task = asyncio.ensure_future(self._watch())
-        self.log.info("live-content: watching %s for changes", self.root_dir)
+        parent = os.path.dirname(target)
+        paths = self._watched_paths.setdefault(parent, set())
+        paths.add(path)
+        task = self._watch_tasks.get(parent)
+        if task is None or task.done():
+            self._watch_tasks[parent] = asyncio.ensure_future(
+                self._watch_directory(parent)
+            )
+            self.log.info("live-content: watching open documents in %s", parent)
 
-    async def _watch(self) -> None:
+    def _unwatch_path(self, path: str) -> None:
+        target = self._to_os_path(path)
+        if target is None:
+            return
+        parent = os.path.dirname(target)
+        paths = self._watched_paths.get(parent)
+        if paths is None:
+            return
+        paths.discard(path)
+        if paths:
+            return
+        del self._watched_paths[parent]
+        task = self._watch_tasks.pop(parent, None)
+        if task is not None:
+            task.cancel()
+        self.log.info("live-content: stopped watching %s", parent)
+
+    async def _watch_directory(self, parent: str) -> None:
         try:
-            async for changes in awatch(self.root_dir, stop_event=self._stop_event):
+            async for changes in awatch(parent, recursive=False):
                 touched = set()
                 for _change, abspath in changes:
                     api_path = self._to_api_path(abspath)
-                    if api_path is not None:
+                    if api_path in self._watched_paths.get(parent, set()):
                         touched.add(api_path)
                 for api_path in touched:
                     if api_path in self._subscriptions:
@@ -199,7 +232,7 @@ class LiveContentManager:
         except asyncio.CancelledError:  # pragma: no cover - shutdown path
             raise
         except Exception:  # noqa: BLE001
-            self.log.exception("live-content: file watcher crashed")
+            self.log.exception("live-content: file watcher crashed for %s", parent)
 
     async def _on_disk_change(self, path: str) -> None:
         """Dispatch a change to a subscribed path."""
@@ -226,11 +259,19 @@ class LiveContentManager:
             self._send(client, message)
 
     def stop(self) -> None:
-        if self._stop_event is not None:
-            self._stop_event.set()
-        if self._watch_task is not None:
-            self._watch_task.cancel()
-            self._watch_task = None
+        for task in self._watch_tasks.values():
+            task.cancel()
+        self._watch_tasks.clear()
+        self._watched_paths.clear()
+
+    def _to_os_path(self, path: str) -> Optional[str]:
+        target = os.path.realpath(os.path.join(self.root_dir, path))
+        try:
+            if os.path.commonpath((self.root_dir, target)) != self.root_dir:
+                return None
+        except ValueError:
+            return None
+        return target
 
     def _to_api_path(self, abspath: str) -> Optional[str]:
         try:
@@ -257,7 +298,6 @@ class LiveContentWebSocketHandler(JupyterHandler, websocket.WebSocketHandler):
 
     def open(self) -> None:
         self.manager.add_client(self)
-        self.manager.ensure_watching()
 
     def on_message(self, message: str) -> None:
         try:

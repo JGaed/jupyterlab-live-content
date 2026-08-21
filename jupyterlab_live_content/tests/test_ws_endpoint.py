@@ -1,5 +1,8 @@
 import asyncio
 import json
+import os
+
+import pytest
 
 
 async def test_ws_broadcasts_server_update_on_disk_change(jp_ws_fetch, jp_root_dir):
@@ -10,8 +13,8 @@ async def test_ws_broadcasts_server_update_on_disk_change(jp_ws_fetch, jp_root_d
 
     ws = await jp_ws_fetch("jupyterlab-live-content", "ws")
     try:
-        # Tell the server we have this file open. This both records the
-        # subscription and (via connect) starts the filesystem watcher.
+        # Tell the server we have this file open. This records the subscription
+        # and starts a non-recursive watcher for its immediate directory.
         ws.write_message(json.dumps({"type": "client_opened", "path": "live.txt"}))
 
         # Give the watcher a moment to spin up and register the subscription.
@@ -25,6 +28,24 @@ async def test_ws_broadcasts_server_update_on_disk_change(jp_ws_fetch, jp_root_d
         msg = json.loads(raw)
         assert msg["type"] == "server_update"
         assert msg["path"] == "live.txt"
+    finally:
+        ws.close()
+
+
+async def test_unrelated_file_change_is_not_broadcast(jp_ws_fetch, jp_root_dir):
+    target = jp_root_dir / "watched.txt"
+    target.write_text("before")
+    unrelated = jp_root_dir / "unrelated.txt"
+    unrelated.write_text("before")
+
+    ws = await jp_ws_fetch("jupyterlab-live-content", "ws")
+    try:
+        ws.write_message(json.dumps({"type": "client_opened", "path": "watched.txt"}))
+        await asyncio.sleep(1.0)
+        unrelated.write_text("after")
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.read_message(), timeout=2.0)
     finally:
         ws.close()
 
@@ -92,5 +113,29 @@ async def test_notebook_update_sends_changed_cell_inline(jp_ws_fetch, jp_root_di
         # only the changed cell is sent, with its content inline
         assert set(update["cells_by_id"]) == {"c2"}
         assert update["cells_by_id"]["c2"]["source"] == "x = 999"
+    finally:
+        ws.close()
+
+
+async def test_atomic_notebook_replacement_is_detected(jp_ws_fetch, jp_root_dir):
+    import copy
+
+    nb_path = jp_root_dir / "atomic.ipynb"
+    replacement = jp_root_dir / ".atomic.ipynb.tmp"
+    _write_nb(nb_path, _NB)
+    ws = await jp_ws_fetch("jupyterlab-live-content", "ws")
+    try:
+        ws.write_message(json.dumps({"type": "client_opened", "path": "atomic.ipynb"}))
+        await _read_of_type(ws, "nb_manifest")
+        await asyncio.sleep(1.0)
+
+        changed = copy.deepcopy(_NB)
+        changed["cells"][0]["source"] = "print(999)"
+        _write_nb(replacement, changed)
+        os.replace(replacement, nb_path)
+
+        update = await _read_of_type(ws, "nb_update")
+        assert set(update["cells_by_id"]) == {"c1"}
+        assert update["cells_by_id"]["c1"]["source"] == "print(999)"
     finally:
         ws.close()
